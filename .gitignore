@@ -14,6 +14,8 @@ zadig*.exe
 
 # Synthesis / sim intermediates
 *.json
+!Motor_CTRL_v5.0/cal.json
+!**/calibration*.json
 *.vvp
 sim.stamp
 *.vcd
@@ -21,6 +23,22 @@ sim.stamp
 *.lxt2
 *.fst
 *.log
+
+# Python
+python/.venv/
+python/**/__pycache__/
+python/**/*.egg-info/
+python/.pytest_cache/
+**/__pycache__/
+*.pyc
+
+# Session / hardware junk
+*.pid
+*.flag
+Motor_CTRL_v*/pack.fs
+Motor_CTRL_v*/um_samples.csv
+Motor_CTRL_v*/fase3_errors.csv
+Motor_CTRL_v*/*.err
 
 # OS / editor
 Thumbs.db
