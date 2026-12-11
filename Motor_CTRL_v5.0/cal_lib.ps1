@@ -1,5 +1,5 @@
-﻿# Shared absolute calibration + closed-loop F motion (Sensor is confirmation).
-# Dot-source from cal_abs.ps1 / draw_1cm2.ps1. Never continue on zero-edge impulses.
+﻿# Shared calibration helpers + closed-loop guide (Sensor is confirmation).
+# Dot-source from cal_pid.ps1. Never continue on zero-edge impulses.
 . (Join-Path $PSScriptRoot 'cal_config.ps1')
 $script:CAL_PATH = Join-Path $PSScriptRoot 'cal.json'
 
@@ -42,7 +42,7 @@ function Read-Cal {
 
 function Assert-OriginSet($c, [string]$Why = 'cal/move') {
     if (-not $c.origin_set) {
-        throw ("REFUSE ${Why}: absolute origin not set. Run .\cal_abs.ps1 -Phase1 (snapshot current pose as 0,0).")
+        throw ("REFUSE ${Why}: absolute origin not set. Run .\cal_pid.ps1 (Fase1 snapshot 0,0).")
     }
     if ($null -eq $c.origin_s1 -or $null -eq $c.origin_s2) {
         throw ("REFUSE ${Why}: origin_set but origin_s1/s2 missing. Re-run -Phase1.")
@@ -240,6 +240,23 @@ function Do-BrakeSoft($sp) {
     $sp.WriteLine("B"); Start-Sleep -Milliseconds 35
 }
 
+# Open-loop un eje: el otro queda en cmd=0 → brake 11 (pwm_drv).
+# Evita A,px,py con el idle en coast accidental tras F/G.
+function Drive-AxisA($sp, [string]$Axis, [int]$SignedPct) {
+    $p = [int]$SignedPct
+    if ($Axis -eq 'X') { $sp.WriteLine("A,$p,0") }
+    elseif ($Axis -eq 'Y') { $sp.WriteLine("A,0,$p") }
+    else { throw "Drive-AxisA: Axis X|Y" }
+}
+
+# Bloquea el eje idle (Fase1: mientras X corre, Y no debe moverse).
+function Lock-Axis($sp, [string]$Axis, [string]$Why = '') {
+    Drive-AxisA $sp $Axis 0
+    Start-Sleep -Milliseconds 10
+    $sp.WriteLine('B'); Start-Sleep -Milliseconds 30
+    if ($Why) { Write-Cal ("LOCK {0} ({1})" -f $Axis, $Why) Cyan }
+}
+
 function Do-Brake($sp, [int]$Pct = 0, [switch]$Soft) {
     # -Soft → solo B (crawl/confirm). Default → asegura posición @ 21..22% ambas PWM.
     if ($Soft) { Do-BrakeSoft $sp; return }
@@ -347,13 +364,23 @@ function Stop-UmLog {
 function Snap-Tele($sp, [int]$Ms = 350, [switch]$Latest) {
     $samples = @()
     $t0 = Get-Date
-    while (((Get-Date) - $t0).TotalMilliseconds -lt $Ms) {
+    $maxMs = if ($Latest) { [math]::Max($Ms + 600, 1200) } else { $Ms }
+    while ($true) {
+        $el = ((Get-Date) - $t0).TotalMilliseconds
+        if ($el -ge $Ms) {
+            if (-not $Latest) { break }
+            $avail = 0
+            try { $avail = [int]$sp.BytesToRead } catch {}
+            if ($avail -le 0 -or $el -ge $maxMs) { break }
+        }
         try {
             $raw = $sp.ReadLine()
             Note-TeleLine $raw
             $t = Parse-Tele $raw
             if ($t) { $samples += $t }
-        } catch {}
+        } catch {
+            if (((Get-Date) - $t0).TotalMilliseconds -ge $Ms) { break }
+        }
     }
     if ($samples.Count -eq 0) { return $null }
     # Durante seek/crawl: SIEMPRE la muestra más nueva (la "estable" ocultaba avance real).
@@ -651,6 +678,8 @@ function Get-PinSign([string]$Axis, [int]$WantSensorUp) {
 }
 
 function Fire-F($sp, [string]$Axis, [int]$Pot, [int]$N, [int]$K) {
+    $other = if ($Axis -eq 'X') { 'Y' } else { 'X' }
+    Lock-Axis $sp $other
     $sp.WriteLine("F,$Axis,$Pot,$N,$K")
     $t0 = Get-Date
     $limit = 2500 + [int](($N * 37) / 1000)
@@ -660,15 +689,21 @@ function Fire-F($sp, [string]$Axis, [int]$Pot, [int]$N, [int]$K) {
             $raw = $sp.ReadLine()
             Note-TeleLine $raw
             $f = Parse-Fdone $raw
-            if ($f) { return $f }
+            if ($f) {
+                Lock-Axis $sp $other
+                return $f
+            }
         } catch {}
     }
+    Lock-Axis $sp $other
     return $null
 }
 
 # G,axis,pot,Sabs — FPGA drives until Sensor hits absolute count, then brake.
 function Fire-G($sp, [string]$Axis, [int]$Pot, [int]$Sabs, [int]$TimeoutMs = 90000) {
     if ($Sabs -lt 0) { $Sabs = 0 }
+    $other = if ($Axis -eq 'X') { 'Y' } else { 'X' }
+    Lock-Axis $sp $other
     $sp.WriteLine("G,$Axis,$Pot,$Sabs")
     $t0 = Get-Date
     $lastLog = Get-Date
@@ -677,8 +712,10 @@ function Fire-G($sp, [string]$Axis, [int]$Pot, [int]$Sabs, [int]$TimeoutMs = 900
             $raw = $sp.ReadLine()
             Note-TeleLine $raw
             $f = Parse-Fdone $raw
-            if ($f -and $f.Kind -eq 'G') { return $f }
-            if ($f -and $f.Kind -eq 'F') { return $f }
+            if ($f -and ($f.Kind -eq 'G' -or $f.Kind -eq 'F')) {
+                Lock-Axis $sp $other
+                return $f
+            }
             if ($raw -match '^[+-]\d{3},' -and (((Get-Date) - $lastLog).TotalMilliseconds -ge 500)) {
                 $p = $raw.Split(',')
                 if ($p.Count -ge 6) {
@@ -689,6 +726,7 @@ function Fire-G($sp, [string]$Axis, [int]$Pot, [int]$Sabs, [int]$TimeoutMs = 900
             }
         } catch {}
     }
+    Lock-Axis $sp $other
     Write-Cal ("Fire-G timeout {0}→{1}" -f $Axis, $Sabs) Yellow
     return $null
 }

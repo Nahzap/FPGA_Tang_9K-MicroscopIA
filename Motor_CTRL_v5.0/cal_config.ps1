@@ -16,23 +16,23 @@ $script:CAL_Y_UM = 67500         # 67.5 mm * 1000
 
 # --- Crucero X (move / T activo) ---
 # Banda 17..19; default/max 19 — con 18 el PID se corta a ~99% (1 flanco corto).
-$script:CAL_CRUISE_X_MIN = 17
+$script:CAL_CRUISE_X_MIN = 18
 $script:CAL_CRUISE_X_MAX = 19
 $script:CAL_CRUISE_X     = 19
 
 # --- Crucero Y ---
-$script:CAL_CRUISE_Y_MIN = 15
-$script:CAL_CRUISE_Y_MAX = 16
-$script:CAL_CRUISE_Y     = 15
+$script:CAL_CRUISE_Y_MIN = 18
+$script:CAL_CRUISE_Y_MAX = 19
+$script:CAL_CRUISE_Y     = 19
 
 # --- Freno (asegura posición; misma % en ambas salidas PWM) ---
-$script:CAL_BRAKE_PCT_MIN = 21
-$script:CAL_BRAKE_PCT_MAX = 22
-$script:CAL_BRAKE_PCT     = 21   # default Do-Brake
+$script:CAL_BRAKE_PCT_MIN = 22
+$script:CAL_BRAKE_PCT_MAX = 23
+$script:CAL_BRAKE_PCT     = 22   # default Do-Brake
 
 # Crawl / sense (Fase1 soft / ID)
-$script:CAL_CRAWL_PCT     = 15
-$script:CAL_SENSE_PCT     = 15
+$script:CAL_CRAWL_PCT     = 19
+$script:CAL_SENSE_PCT     = 19
 $script:CAL_SENSE_N       = 25
 
 # Tol guía Fase3 (µm); 0 en callers → auto max(floor, 1 flanco)

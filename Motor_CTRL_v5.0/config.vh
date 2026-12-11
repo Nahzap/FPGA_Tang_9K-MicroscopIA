@@ -75,7 +75,7 @@
 
 // ---------------------------------------------------------------------
 //  6. GUIAS (referencia absoluta; origen 0,0 = abajo-izquierda)
-//     Calibracion: cal_abs.ps1  →  cal.json (mm = MAX * Sensor / Sensor_fin)
+//     Calibracion: cal_pid.ps1  →  cal.json (mm = MAX * Sensor / Sensor_fin)
 // ---------------------------------------------------------------------
 `define CFG_X_UM        55000       // um    0 .. 55,0 mm en X
 `define CFG_Y_UM        67500       // um    0 .. 67,5 mm en Y

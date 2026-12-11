@@ -67,29 +67,32 @@ function Find-HardStop-Dir {
     $noMoveBumps = 0           # flats ANTES de MOVE (seek power)
     $t0 = Get-Date
     $minCounts = $MinEdges * $script:CAL_STEP
-    Write-Cal ("HARDSTOP {0} dir={1} (FIJO) seek={2}%..{3}% (+1) minEdges={4}" -f `
-        $Label, $Dir, $pct, $PctMax, $MinEdges) Cyan
+    $other = if ($Ax -eq 'X') { 'Y' } else { 'X' }
+    Lock-Axis $sp $other ("HARDSTOP $Label")
+    Write-Cal ("HARDSTOP {0} dir={1} (FIJO) seek={2}%..{3}% (+1) minEdges={4} | lock {5}" -f `
+        $Label, $Dir, $pct, $PctMax, $MinEdges, $other) Cyan
+    try { $sp.DiscardInBuffer() } catch {}
     while (((Get-Date) - $t0).TotalMinutes -lt $TimeoutMin) {
-        $px = 0; $py = 0
-        if ($Ax -eq 'X') { $px = $Dir * $pct } else { $py = $Dir * $pct }
+        $cmd = $Dir * $pct
 
         if ($confirm -gt 0) {
-            # TOPE: pulsos cortos A al movePct — potencia CONGELADA; freno @ brake%
+            # TOPE: pulsos cortos A al movePct — potencia CONGELADA; idle locked
             $pct = if ($null -ne $movePct) { $movePct } else { $pct }
-            if ($Ax -eq 'X') { $px = $Dir * $pct } else { $py = $Dir * $pct }
-            $sp.WriteLine("A,$px,$py")
+            $cmd = $Dir * $pct
+            Drive-AxisA $sp $Ax $cmd
             Start-Sleep -Milliseconds 45
-            Do-BrakeSoft $sp   # confirm: sin T@21 (no trabar)
+            Do-BrakeSoft $sp
+            Lock-Axis $sp $other
             Start-Sleep -Milliseconds 160
             $t = Snap-Tele $sp 80 -Latest
         } elseif ($saw -and $null -ne $movePct) {
-            # CRUISE suave: F largo continuo (trozos cortos = temblor)
+            # CRUISE: F largo; Fire-F re-lockea el otro eje
             $fPot = $Dir * $movePct
             [void](Fire-F $sp $Ax $fPot 25000 0)
             $t = Snap-Tele $sp 120 -Latest
         } else {
-            # SEEK power: A corto +1%
-            $sp.WriteLine("A,$px,$py")
+            # SEEK power: A corto +1% (idle = 0 → brake)
+            Drive-AxisA $sp $Ax $cmd
             Start-Sleep -Milliseconds 80
             $t = Snap-Tele $sp 80 -Latest
         }
@@ -197,7 +200,8 @@ function Return-AxisToSensor {
         [int]$TimeoutSec = 180, [int]$TolStep = 2,
         [int]$ConfirmN = 0,
         [int]$FlatMs = 0,
-        [switch]$ReZero
+        [switch]$ReZero,
+        $DetectedMinS = $null
     )
     if ($Ax -eq 'X') {
         $Pct = [int]$script:CAL_CRUISE_X_MIN
@@ -209,12 +213,18 @@ function Return-AxisToSensor {
     if ($ConfirmN -le 0) { $ConfirmN = [int]$script:CAL_CONFIRM_N }
     if ($FlatMs -le 0) { $FlatMs = [int]$script:CAL_FLAT_MS }
     $tol = $TolStep * $script:CAL_STEP
+    # No aceptar "MIN" lejos del pedido (falso flat mid-travel, caso Y @67284 / X @13944).
+    $nearTol = 10 * $script:CAL_STEP
+    # Al volver al tope inferior tras MAX (STgt=0), aceptar stall físico real hasta ~50 flancos
+    # sobre 0 (p.ej. S=1092..1428 por juego/desfase) si ya recorrió >=75% del retorno.
+    $minEndTol = 50 * $script:CAL_STEP
+    $minStopS = $null
     $pct = $Pct
     $t = Snap-Tele $sp 120 -Latest
     if (-not $t) { throw "RETURN $Ax sin tele" }
     $s = if ($Ax -eq 'X') { [int]$t.S1 } else { [int]$t.S2 }
     $s0 = $s
-    Write-Cal ("RETURN/MIN {0} → S={1} via G + {2} confirms cruise={3}..{4} brake={5}" -f `
+    Write-Cal ("RETURN/MIN {0} → S={1} via G+crawl + {2} confirms cruise={3}..{4} brake={5}" -f `
         $Ax, $STgt, $ConfirmN, $Pct, $PctMax, $script:CAL_BRAKE_PCT) Cyan
     Write-Cal ("  start S={0} pct={1}" -f $s, $pct)
 
@@ -222,11 +232,12 @@ function Return-AxisToSensor {
     if ([math]::Abs($s - $STgt) -gt $tol) {
         $sgn = Get-SensorCmdSign $s $STgt
         if ($sgn -eq 0) { $sgn = -1 }
+        $other = if ($Ax -eq 'X') { 'Y' } else { 'X' }
+        Lock-Axis $sp $other 'RETURN'
         $moved = $false
+        $s2 = $s
         while ($pct -le $PctMax) {
-            $ka = 0; $kb = 0
-            if ($Ax -eq 'X') { $ka = $sgn * $pct } else { $kb = $sgn * $pct }
-            $sp.WriteLine("A,$ka,$kb")
+            Drive-AxisA $sp $Ax ($sgn * $pct)
             Start-Sleep -Milliseconds 120
             $t = Snap-Tele $sp 80 -Latest
             $s2 = if ($t) { if ($Ax -eq 'X') { [int]$t.S1 } else { [int]$t.S2 } } else { $s }
@@ -241,17 +252,17 @@ function Return-AxisToSensor {
         }
         if (-not $moved) { $pct = $PctMax }
         Do-BrakeSoft $sp
+        Lock-Axis $sp $other
 
         $sgn = Get-SensorCmdSign $s2 $STgt
         if ($sgn -eq 0) { $sgn = -1 }
         $gPot = $sgn * $pct
-        Write-Cal ("  G {0} pot={1} → Sabs={2}" -f $Ax, $gPot, $STgt) Cyan
+        Write-Cal ("  G {0} pot={1} → Sabs={2} (lock {3})" -f $Ax, $gPot, $STgt, $other) Cyan
         [void](Fire-G $sp $Ax $gPot $STgt ([int]($TimeoutSec * 1000)))
-        # Si G false-GDONE alto: un reintento
         $t = Snap-Tele $sp 200 -Latest
         $s = if ($t) { if ($Ax -eq 'X') { [int]$t.S1 } else { [int]$t.S2 } } else { $s2 }
         if ([math]::Abs($s - $STgt) -gt (30 * $script:CAL_STEP)) {
-            Write-Cal ("  G incomplete S={0} — retry G" -f $s) Yellow
+            Write-Cal ("  G incomplete S={0} — retry G @{1}%" -f $s, $PctMax) Yellow
             $sgn = Get-SensorCmdSign $s $STgt
             if ($sgn -eq 0) { $sgn = -1 }
             [void](Fire-G $sp $Ax ($sgn * $PctMax) $STgt ([int]($TimeoutSec * 1000)))
@@ -259,45 +270,98 @@ function Return-AxisToSensor {
             $s = if ($t) { if ($Ax -eq 'X') { [int]$t.S1 } else { [int]$t.S2 } } else { $s }
         }
         Write-Cal ("  post-G S={0} travelDown={1}" -f $s, ($s0 - $s))
+
+        # Fallback: G se quedó alto → crawl continuo A hacia STgt (idle locked).
+        if ([math]::Abs($s - $STgt) -gt $nearTol) {
+            Write-Cal ("  FALLBACK crawl A → S={0} (G quedó lejos)" -f $STgt) Yellow
+            $pct = $PctMax
+            $tCrawl0 = Get-Date
+            $lastS = $s
+            $stallN = 0
+            while (((Get-Date) - $tCrawl0).TotalSeconds -lt $TimeoutSec) {
+                $sgn = Get-SensorCmdSign $s $STgt
+                if ($sgn -eq 0) { break }
+                Drive-AxisA $sp $Ax ($sgn * $pct)
+                Start-Sleep -Milliseconds 80
+                $t = Snap-Tele $sp 60 -Latest
+                if (-not $t) { continue }
+                $s = if ($Ax -eq 'X') { [int]$t.S1 } else { [int]$t.S2 }
+                if ([math]::Abs($s - $STgt) -le $nearTol) {
+                    Write-Cal ("  crawl near tgt S={0}" -f $s) Green
+                    break
+                }
+                if ([math]::Abs($s - $lastS) -lt $script:CAL_STEP) {
+                    $stallN++
+                    if ($stallN -ge 15) {
+                        if ($STgt -eq 0 -and $s -le $minEndTol -and ($s0 -le $minEndTol -or ($s0 - $s) -ge (0.75 * $s0))) {
+                            $minStopS = $s
+                            Write-Cal ("  TOPE MIN físico detectado en S={0} (+{1} flancos sobre 0; travelDown={2})" -f `
+                                $s, [int][math]::Round($s / $script:CAL_STEP), ($s0 - $s)) Green
+                            break
+                        }
+                        Write-Cal ("  crawl STALL S={0} (faltan {1}) — abort RETURN" -f `
+                            $s, [math]::Abs($s - $STgt)) Red
+                        Do-BrakeSoft $sp
+                        throw ("RETURN {0}: crawl stall S={1} tgt={2} (falso min rechazado)" -f $Ax, $s, $STgt)
+                    }
+                } else {
+                    $stallN = 0
+                    $lastS = $s
+                }
+            }
+            Do-BrakeSoft $sp
+            Lock-Axis $sp $other
+            Write-Cal ("  post-crawl S={0} travelDown={1}" -f $s, ($s0 - $s))
+        }
     }
 
-    # 3 confirms en el mínimo (pulso corto + BrakeSoft)
+    $other = if ($Ax -eq 'X') { 'Y' } else { 'X' }
+    $confirmRef = if ($null -ne $minStopS) { [int]$minStopS } else { $STgt }
+    # 3 confirms SOLO cerca del pedido (o del tope MIN físico detectado) — sin patadas A (rebote Y).
+    if ([math]::Abs($s - $confirmRef) -gt $nearTol) {
+        Do-BrakeSoft $sp
+        throw ("RETURN {0}: lejos de tgt antes de confirm S={1} tgt={2}" -f $Ax, $s, $confirmRef)
+    }
+
     $confirm = 0
     $peak = $s
-    $stillStart = Get-Date
     $tConfirm0 = Get-Date
     while ($confirm -lt $ConfirmN -and (((Get-Date) - $tConfirm0).TotalSeconds -lt 60)) {
-        $t = Snap-Tele $sp 70 -Latest
+        Do-BrakeSoft $sp
+        Lock-Axis $sp $other
+        $t = Snap-Tele $sp $FlatMs -Latest
         if (-not $t) { continue }
         $s = if ($Ax -eq 'X') { [int]$t.S1 } else { [int]$t.S2 }
         if ($s -lt $peak) { $peak = $s }
-        $sgn = Get-SensorCmdSign $s $STgt
-        if ($sgn -eq 0) { $sgn = -1 }
-        if (((Get-Date) - $stillStart).TotalMilliseconds -lt $FlatMs) {
-            $ka = 0; $kb = 0
-            if ($Ax -eq 'X') { $ka = $sgn * $pct } else { $kb = $sgn * $pct }
-            $sp.WriteLine("A,$ka,$kb")
-            Start-Sleep -Milliseconds 40
-            continue
+        if ([math]::Abs($s - $confirmRef) -gt $nearTol) {
+            Write-Cal ("  confirm abort: S={0} salió de near-tgt" -f $s) Yellow
+            break
         }
         $confirm++
-        Write-Cal ("  MIN flat S={0} confirm={1}/{2} pct={3}" -f $s, $confirm, $ConfirmN, $pct) Cyan
-        $ka = 0; $kb = 0
-        if ($Ax -eq 'X') { $ka = $sgn * $pct } else { $kb = $sgn * $pct }
-        $sp.WriteLine("A,$ka,$kb")
-        Start-Sleep -Milliseconds 45
-        Do-BrakeSoft $sp
-        Start-Sleep -Milliseconds 200
-        $stillStart = Get-Date
+        Write-Cal ("  MIN flat S={0} confirm={1}/{2} (hold/B, no A kick)" -f `
+            $s, $confirm, $ConfirmN) Cyan
     }
-    Do-Brake $sp
+    Do-BrakeSoft $sp
+    Lock-Axis $sp $other
     $t = Snap-Tele $sp 200 -Latest
     $s = if ($t) { if ($Ax -eq 'X') { [int]$t.S1 } else { [int]$t.S2 } } else { $s }
-    Write-Cal ("  DONE MIN {0} S={1} peakMin={2} (3 confirms, G)" -f $Ax, $s, $peak) Green
+    if ($confirm -lt $ConfirmN -or [math]::Abs($s - $confirmRef) -gt $nearTol) {
+        throw ("RETURN {0}: MIN no validado S={1} tgt={2} confirms={3}/{4}" -f `
+            $Ax, $s, $confirmRef, $confirm, $ConfirmN)
+    }
+    Write-Cal ("  DONE MIN {0} S={1} peakMin={2} (3 confirms)" -f $Ax, $s, $peak) Green
+    if ($DetectedMinS -is [ref]) {
+        $DetectedMinS.Value = if ($null -ne $minStopS) { [int]$s } else { 0 }
+    }
     if ($ReZero -or $STgt -eq 0) {
+        if ([math]::Abs($s - $confirmRef) -gt $nearTol) {
+            throw ("RETURN {0}: refuse re-ZERO lejos S={1} tgt={2}" -f $Ax, $s, $confirmRef)
+        }
         Write-Cal ("  re-ZERO en mínimo mecánico S={0}" -f $s) Cyan
+        try { $sp.DiscardInBuffer() } catch {}
         if ($Ax -eq 'X') { $sp.WriteLine('x_zero') } else { $sp.WriteLine('y_zero') }
         Start-Sleep -Milliseconds 100
+        try { $sp.DiscardInBuffer() } catch {}
         $t = Snap-Tele $sp 250 -Latest
         $s = if ($t) { if ($Ax -eq 'X') { [int]$t.S1 } else { [int]$t.S2 } } else { 0 }
         Write-Cal ("  post-zero {0} S={1}" -f $Ax, $s) Green
@@ -333,8 +397,9 @@ try {
     # ---------- 0) HOME mínimo mecánico ----------
     if (-not $SkipHome) {
         Write-Cal '======== [0] HOME → tope mínimo (Sensor↓) ========' Cyan
-        # Min: sin MinEdges (ya puede estar cerca del tope).
+        Lock-Axis $sp 'Y' 'HOME-X'
         [void](Find-HardStop-Dir $sp 'X' -1 'X_min' -FlatMs $StillMs -MinEdges 0)
+        Lock-Axis $sp 'X' 'HOME-Y'
         [void](Find-HardStop-Dir $sp 'Y' -1 'Y_min' -FlatMs $StillMs -MinEdges 0)
         Do-ZeroSensors $sp
         Apply-SenseInv $sp $c   # I otra vez: reset borra sentido
@@ -368,7 +433,9 @@ try {
         Save-Cal $c
         Write-Cal ("ORIGIN 0,0 = S({0},{1})" -f $c.s1_ini, $c.s2_ini) Green
 
-        # SEEK power-to-move (+1% unitario) hasta avanzar; guarda move_pct_*
+        # --- Eje X (Y bloqueado) ---
+        Write-Cal '======== Fase1-X (Y LOCK) ========' Magenta
+        Lock-Axis $sp 'Y' 'Fase1-X'
         $hx = Find-HardStop-Dir $sp 'X' 1 'X_fin' -FlatMs $StillMs -MinEdges 40
         $c.s1_fin = [int]$hx.S
         if ($c.s1_fin -le $c.s1_ini) { throw 'X fin<=ini' }
@@ -378,16 +445,27 @@ try {
         $sp.WriteLine('x_final'); Start-Sleep -Milliseconds 40
         Write-Cal ("x_final armado @ S1={0} (~{1} flancos)" -f $c.s1_fin, [int][math]::Round($c.s1_fin / $script:CAL_STEP)) Green
         Save-Cal $c
-        Write-Cal ("RETURN/MIN X @ {0}% — 3 confirms; brake@{1}" -f $mx, $script:CAL_BRAKE_PCT) Cyan
-        [void](Return-AxisToSensor $sp 'X' 0 -ReZero)
-        Do-Brake $sp
+        Lock-Axis $sp 'Y' 'RETURN-X'
+        Write-Cal ("RETURN/MIN X @ {0}% — 3 confirms; Y locked" -f $mx) Cyan
+        $minX = 0
+        [void](Return-AxisToSensor $sp 'X' 0 -ReZero -DetectedMinS ([ref]$minX))
+        $spanX = if ($minX -gt 0 -and ([int]$hx.S - $minX) -gt 0) { [int]$hx.S - $minX } elseif ([int]$hx.Travel -gt 0) { [int]$hx.Travel } else { [int]$hx.S }
+        if ($minX -gt 0) { Write-Cal ("X span ajustado por tope MIN={0}: {1} − {0} = {2}" -f $minX, $hx.S, $spanX) Yellow }
+        Do-BrakeSoft $sp
+        Lock-Axis $sp 'Y' 'post-X'
         $tZ = Snap-Tele $sp 250 -Latest
+        Write-Cal ("post-X lock check S1={0} S2={1} (S2 debe ~0)" -f $tZ.S1, $tZ.S2)
+        if ([int]$tZ.S2 -gt (20 * $script:CAL_STEP)) {
+            throw ("Y se movió durante cal X: S2={0} — abort" -f $tZ.S2)
+        }
         Set-CalProp $c 's1_ini' ([int]$tZ.S1)
         Set-CalProp $c 'origin_s1' ([int]$tZ.S1)
-        Set-CalProp $c 's1_fin' ([int]$hx.S)
-        if ([int]$hx.Travel -gt 0) { Set-CalProp $c 's1_fin' ([int]$hx.Travel) }
+        Set-CalProp $c 's1_fin' $spanX
         Save-Cal $c
 
+        # --- Eje Y (X bloqueado) ---
+        Write-Cal '======== Fase1-Y (X LOCK) ========' Magenta
+        Lock-Axis $sp 'X' 'Fase1-Y'
         $hy = Find-HardStop-Dir $sp 'Y' 1 'Y_fin' -FlatMs $StillMs -MinEdges 40
         $c.s2_fin = [int]$hy.S
         if ($c.s2_fin -le $c.s2_ini) { throw 'Y fin<=ini' }
@@ -397,14 +475,23 @@ try {
         $sp.WriteLine('y_final'); Start-Sleep -Milliseconds 40
         Write-Cal ("y_final armado @ S2={0} (~{1} flancos)" -f $c.s2_fin, [int][math]::Round($c.s2_fin / $script:CAL_STEP)) Green
         Save-Cal $c
-        Write-Cal ("RETURN/MIN Y @ {0}% — 3 confirms; brake@{1}" -f $my, $script:CAL_BRAKE_PCT) Cyan
-        [void](Return-AxisToSensor $sp 'Y' 0 -ReZero)
-        Do-Brake $sp
+        Lock-Axis $sp 'X' 'RETURN-Y'
+        Write-Cal ("RETURN/MIN Y @ {0}% — 3 confirms; X locked" -f $my) Cyan
+        $minY = 0
+        [void](Return-AxisToSensor $sp 'Y' 0 -ReZero -DetectedMinS ([ref]$minY))
+        $spanY = if ($minY -gt 0 -and ([int]$hy.S - $minY) -gt 0) { [int]$hy.S - $minY } elseif ([int]$hy.Travel -gt 0) { [int]$hy.Travel } else { [int]$hy.S }
+        if ($minY -gt 0) { Write-Cal ("Y span ajustado por tope MIN={0}: {1} − {0} = {2}" -f $minY, $hy.S, $spanY) Yellow }
+        Do-BrakeSoft $sp
+        Lock-Axis $sp 'X' 'post-Y'
         $tZ = Snap-Tele $sp 250 -Latest
+        Write-Cal ("post-Y lock check S1={0} S2={1}" -f $tZ.S1, $tZ.S2)
+        if ([int]$tZ.S1 -gt (20 * $script:CAL_STEP)) {
+            throw ("X se movió durante cal Y: S1={0} — abort" -f $tZ.S1)
+        }
         Set-CalProp $c 's2_ini' ([int]$tZ.S2)
         Set-CalProp $c 'origin_s2' ([int]$tZ.S2)
-        if ([int]$hy.Travel -gt 0) { Set-CalProp $c 's2_fin' ([int]$hy.Travel) }
-        Do-Brake $sp
+        Set-CalProp $c 's2_fin' $spanY
+        Do-BrakeSoft $sp
         Set-CalProp $c 'phase1_done' $true
         Set-CalProp $c 'crawl_pct' $CrawlPct
         Set-CalProp $c 'cruise_pct_x' $mx
@@ -412,8 +499,8 @@ try {
         Set-CalProp $c 'brake_pct' $script:CAL_BRAKE_PCT
         Set-CalProp $c 's1_ini' 0
         Set-CalProp $c 's2_ini' 0
-        if ([int]$hx.Travel -gt 0) { Set-CalProp $c 's1_fin' ([int]$hx.Travel) }
-        if ([int]$hy.Travel -gt 0) { Set-CalProp $c 's2_fin' ([int]$hy.Travel) }
+        Set-CalProp $c 's1_fin' $spanX
+        Set-CalProp $c 's2_fin' $spanY
         Save-Cal $c
         Write-Cal ("FASE1 OK  X=0..{0}  Y=0..{1}  cruise X={2} Y={3} brake={4}" -f `
             $c.s1_fin, $c.s2_fin, $mx, $my, $script:CAL_BRAKE_PCT) Green
